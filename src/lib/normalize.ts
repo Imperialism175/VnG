@@ -67,7 +67,13 @@ export type ClientMessage =
       ability_level?: number | null
       desired_ability_level?: number | null
     }
-  | { type: 'DICE_REROLL_INSPIRED'; expression?: string; count?: number; sides?: number; modifier?: number }
+  | {
+      type: 'DICE_REROLL_INSPIRED'
+      expression?: string
+      count?: number
+      sides?: number
+      modifier?: number
+    }
   | { type: 'CHAT_MESSAGE'; text: string }
   | { type: 'CHANGE_GM'; new_gm_id: string }
   | { type: 'SHOW_ENCOUNTER'; encounter: Partial<Encounter> }

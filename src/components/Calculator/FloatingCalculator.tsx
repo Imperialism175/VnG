@@ -85,7 +85,8 @@ export function FloatingCalculator({ open, onClose }: FloatingCalculatorProps) {
       setWaitingNext(false)
       return
     }
-    setDisplay((prev) => (prev === '0' ? digit : `${prev}${digit}`))
+    const next = display === '0' ? digit : `${display}${digit}`
+    setDisplay(next)
   }
 
   function inputDot() {
@@ -160,6 +161,10 @@ export function FloatingCalculator({ open, onClose }: FloatingCalculatorProps) {
     setOperator(nextOp)
     setWaitingNext(true)
     setLastOperand(null)
+  }
+
+  function handleEquals() {
+    evaluate()
   }
 
   function evaluate() {
@@ -238,7 +243,7 @@ export function FloatingCalculator({ open, onClose }: FloatingCalculatorProps) {
 
           <button
             type="button"
-            onClick={evaluate}
+            onClick={handleEquals}
             className="col-span-4 mt-1 border border-vng-border bg-vng-amber/10 text-vng-amber hover:bg-vng-amber/20 py-2 text-sm font-semibold"
           >
             =

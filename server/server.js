@@ -39,6 +39,14 @@ import {
   DICE_ROLL_COOLDOWN_MS,
 } from './roomPresence.js'
 import { rooms, SERVER_PORT, MAX_ROLLS, MAX_CHAT, getLanAddresses } from './state.js'
+import {
+  createWish,
+  getWishesByPlayer,
+  getAllWishes,
+  updateWish,
+  getUnreadCount,
+  getPremiumPlayer,
+} from './wishes.js'
 
 const HOST = process.env.HOST || '0.0.0.0'
 const __dirname = fileURLToPath(new URL('.', import.meta.url))
@@ -49,6 +57,10 @@ const LEADERBOARD_EDIT_PASSWORD = 'скибиди дания швеция'
 
 function normalizeLeaderboardPassword(value) {
   return String(value ?? '').trim().toLowerCase().replace(/\s+/g, ' ')
+}
+
+function actorIsGm(player, msg) {
+  return Boolean(player.is_gm)
 }
 
 function cloneHallOfFame(hall) {
@@ -114,15 +126,20 @@ const SPECIAL_FIELD_SLOTS = [
 
 function ensureSpecialTextFields(textFields) {
   const existing = Array.isArray(textFields) ? textFields : []
-  const byName = new Map(existing.map((f) => [String(f?.name ?? '').trim().toLowerCase(), f]))
-  return SPECIAL_FIELD_SLOTS.map((slot) => {
-    const found = slot.aliases
-      .map((alias) => byName.get(alias))
-      .find((field) => Boolean(field))
-    return found
-      ? { ...found }
-      : { id: randomUUID(), name: slot.fallback, value: '' }
-  })
+  const remaining = [...existing]
+  const core = []
+  for (const slot of SPECIAL_FIELD_SLOTS) {
+    const idx = remaining.findIndex((f) =>
+      slot.aliases.includes(String(f?.name ?? '').trim().toLowerCase())
+    )
+    if (idx >= 0) {
+      core.push({ ...remaining[idx] })
+      remaining.splice(idx, 1)
+    } else {
+      core.push({ id: randomUUID(), name: slot.fallback, value: '' })
+    }
+  }
+  return [...core, ...remaining.map((f) => ({ ...f }))]
 }
 
 function ensureAbilityLevelsText(textFields) {
@@ -631,6 +648,96 @@ const httpServer = createServer(async (req, res) => {
       return
     }
 
+
+     // --- VNG PREMIUM endpoints ---
+
+     function escapeHtml(str) {
+       return String(str ?? '')
+         .replace(/&/g, '&amp;')
+         .replace(/</g, '&lt;')
+         .replace(/>/g, '&gt;')
+         .replace(/"/g, '&quot;')
+         .replace(/'/g, '&#39;')
+     }
+
+
+    if (req.method === 'POST' && url.pathname === '/api/premium/wish') {
+      const { playerId, playerName, text, contact, offeredPrice } = body
+      try {
+        const wish = createWish(String(playerId ?? ''), String(playerName ?? ''), {
+          text: escapeHtml(text),
+          contact: escapeHtml(contact),
+          offeredPrice: offeredPrice ? escapeHtml(offeredPrice) : undefined,
+        })
+        json(201, { ok: true, wish })
+      } catch (e) {
+        json(400, { ok: false, error: e.message })
+      }
+      return
+    }
+
+     if (req.method === 'GET' && url.pathname === '/api/premium/wish') {
+       const playerId = String(url.searchParams.get('playerId') ?? '').trim()
+       if (!playerId) {
+         json(400, { ok: false, error: 'Необходим playerId' })
+         return
+       }
+       json(200, {
+         ok: true,
+         wishes: getWishesByPlayer(playerId),
+         premiumInfo: getPremiumPlayer(playerId),
+       })
+       return
+     }
+
+     if (req.method === 'GET' && url.pathname === '/api/premium/admin/wishes') {
+       const adminEnv = process.env.VNG_ADMIN_ID
+       if (!adminEnv) {
+         json(403, { ok: false, error: 'Не настроен администратор' })
+         return
+       }
+       const adminId = String(url.searchParams.get('adminId') ?? '').trim()
+       if (adminId !== adminEnv) {
+         json(403, { ok: false, error: 'Нет доступа' })
+         return
+       }
+       json(200, { ok: true, wishes: getAllWishes(), unreadCount: getUnreadCount() })
+       return
+     }
+
+    if (req.method === 'PATCH' && url.pathname.startsWith('/api/premium/admin/wish/')) {
+      const wishId = url.pathname.split('/api/premium/admin/wish/')[1] ?? ''
+      const patchBody = body
+      const adminEnv = process.env.VNG_ADMIN_ID
+      if (!adminEnv) {
+        json(403, { ok: false, error: 'Не настроен администратор' })
+        return
+      }
+      const adminId = String(patchBody.adminId ?? '').trim()
+      if (adminId !== adminEnv) {
+        json(403, { ok: false, error: 'Нет доступа' })
+        return
+      }
+       const ALLOWED_STATUSES = ['new', 'negotiating', 'paid', 'in_progress', 'done', 'rejected', 'refunded']
+       const updates = {}
+       if (patchBody.status !== undefined) {
+         if (!ALLOWED_STATUSES.includes(patchBody.status)) {
+           json(400, { ok: false, error: `Недопустимый статус: ${patchBody.status}` })
+           return
+         }
+         updates.status = patchBody.status
+       }
+       if (patchBody.finalPrice !== undefined) updates.finalPrice = escapeHtml(patchBody.finalPrice)
+       if (patchBody.adminNote !== undefined) updates.adminNote = escapeHtml(patchBody.adminNote)
+       try {
+         const wish = updateWish(wishId, updates, adminId)
+         json(200, { ok: true, wish })
+       } catch (e) {
+         json(400, { ok: false, error: e.message })
+       }
+       return
+     }
+
     if (req.method === 'GET' && serveStatic(req, res)) return
 
     json(404, { error: 'Not found' })
@@ -669,7 +776,7 @@ wss.on('connection', (ws, req) => {
       const char = msg.character
       if (!char?.player_id) return
       const targetId = char.player_id
-      if (targetId !== playerId && !player.is_gm) {
+      if (targetId !== playerId && !actorIsGm(player, msg)) {
         send(ws, { type: 'ERROR', message: 'Нельзя редактировать чужой лист' })
         return
       }
@@ -681,11 +788,11 @@ wss.on('connection', (ws, req) => {
         room_id: room.id,
       }
       const counters =
-        player.is_gm || targetId !== playerId
+        actorIsGm(player, msg) || targetId !== playerId
           ? base.counters
           : applyPlayerCounterPolicy(existing, base)
       const playerLockedPayload =
-        !player.is_gm && targetId === playerId
+        !actorIsGm(player, msg) && targetId === playerId
           ? applyPlayerLocks(existing, { ...base, counters })
           : { text_fields: base.text_fields, stats: base.stats, counters }
       const resolvedTextFields = ensureAbilityLevelsTextForPreset(
@@ -693,39 +800,90 @@ wss.on('connection', (ws, req) => {
         base.sheet_preset_id ?? null,
         base.class_status ?? ''
       )
+      let finalStats = playerLockedPayload.stats
+      let finalSpells = existing?.spells || []
+      let finalChoiceConfirmed = existing?.spellsChoiceConfirmed || false
+
+      if (base.sheet_preset_id === 'old-friend') {
+        if (Array.isArray(finalStats)) {
+          finalStats = finalStats.map(s => {
+            if (['механика', 'плоть', 'духовность'].includes(s.name.toLowerCase())) {
+              let val = parseInt(s.value, 10)
+              if (isNaN(val) || val < -1) val = -1
+              else if (val > 1) val = 1
+              return { ...s, value: String(val >= 0 && val !== 0 ? `+${val}` : val) }
+            }
+            return s
+          })
+        }
+
+        if (actorIsGm(player, msg)) {
+          finalSpells = char.spells || finalSpells
+          finalChoiceConfirmed = char.spellsChoiceConfirmed !== undefined ? char.spellsChoiceConfirmed : finalChoiceConfirmed
+        } else if (targetId === playerId) {
+          const newChoiceConfirmed = char.spellsChoiceConfirmed === true
+          const isStartingConfirmation = !existing?.spellsChoiceConfirmed && newChoiceConfirmed
+          
+          if (isStartingConfirmation) {
+            const requestedUnlockedCount = (char.spells || []).filter(s => s.unlocked).length
+            if (requestedUnlockedCount === 4) {
+              finalChoiceConfirmed = true
+              finalSpells = (char.spells || []).map(cs => {
+                const ex = finalSpells.find(s => s.level === cs.level)
+                return { 
+                  level: cs.level, 
+                  text: cs.text !== undefined ? cs.text : (ex?.text ?? ''),
+                  unlocked: Boolean(cs.unlocked) 
+                }
+              })
+            }
+          } else {
+            finalSpells = finalSpells.map(ex => {
+              const cs = (char.spells || []).find(s => s.level === ex.level)
+              if (cs && ex.unlocked) {
+                return { ...ex, text: cs.text !== undefined ? cs.text : ex.text }
+              }
+              return ex
+            })
+          }
+        }
+      }
+
       const updated = {
         ...base,
         text_fields: resolvedTextFields,
-        special_field_locks: player.is_gm
+        special_field_locks: actorIsGm(player, msg)
           ? sanitizeSpecialFieldLocks(char.special_field_locks ?? base.special_field_locks, resolvedTextFields)
           : (Array.isArray(existing?.special_field_locks) ? existing.special_field_locks : []),
-        stat_points_locked: player.is_gm
+        stat_points_locked: actorIsGm(player, msg)
           ? Boolean(char.stat_points_locked ?? base.stat_points_locked)
           : Boolean(existing?.stat_points_locked),
-        stats: playerLockedPayload.stats,
+        stats: finalStats,
         counters: ensureInspirationCounter(playerLockedPayload.counters),
         is_npc: existing?.is_npc ?? base.is_npc ?? isNpcCharacter({ player_id: targetId }),
         npc_visibility:
-          player.is_gm &&
+          actorIsGm(player, msg) &&
           typeof char.npc_visibility === 'string' &&
           (char.npc_visibility === 'full' || char.npc_visibility === 'restricted')
             ? char.npc_visibility
             : (existing?.npc_visibility ?? base.npc_visibility ?? null),
         in_party:
-          player.is_gm && typeof char.in_party === 'boolean'
+          actorIsGm(player, msg) && typeof char.in_party === 'boolean'
             ? char.in_party
             : (existing?.in_party ?? base.in_party ?? false),
+        spells: finalSpells,
+        spellsChoiceConfirmed: finalChoiceConfirmed,
         updated_at: new Date().toISOString(),
       }
       // Для совместимости: если ГМ управляет npc_visibility — синхронизируем in_party
-      if (player.is_gm && (updated.npc_visibility === 'full' || updated.npc_visibility === 'restricted')) {
+      if (actorIsGm(player, msg) && (updated.npc_visibility === 'full' || updated.npc_visibility === 'restricted')) {
         updated.in_party = updated.npc_visibility === 'full'
       }
       room.characters.set(targetId, updated)
       broadcast(room, { type: 'CHARACTER_UPDATED', character: updated })
     }
 
-    if (msg.type === 'CREATE_NPC_CHARACTER' && player.is_gm) {
+    if (msg.type === 'CREATE_NPC_CHARACTER' && actorIsGm(player, msg)) {
       const label = String(msg.name ?? msg.player_name ?? 'Персонаж').trim().slice(0, 48) || 'Персонаж'
       const npcId = `npc-${randomUUID()}`
       const npc = createEmptyCharacter(room.id, npcId, label, { isNpc: true, name: label })
@@ -733,7 +891,7 @@ wss.on('connection', (ws, req) => {
       broadcast(room, { type: 'CHARACTER_UPDATED', character: npc })
     }
 
-    if (msg.type === 'DELETE_NPC_CHARACTER' && player.is_gm) {
+    if (msg.type === 'DELETE_NPC_CHARACTER' && actorIsGm(player, msg)) {
       const targetId = msg.player_id
       if (!targetId || !String(targetId).startsWith('npc-')) return
       if (room.players.has(targetId)) {
@@ -754,7 +912,7 @@ wss.on('connection', (ws, req) => {
       broadcastPresence(room, broadcast)
     }
 
-    if (msg.type === 'SET_DICE_PERMISSION' && player.is_gm) {
+    if (msg.type === 'SET_DICE_PERMISSION' && actorIsGm(player, msg)) {
       const targetId = msg.player_id
       if (!targetId || targetId === playerId) return
       const target = room.players.get(targetId)
@@ -765,7 +923,7 @@ wss.on('connection', (ws, req) => {
       broadcastPresence(room, broadcast)
     }
 
-    if (msg.type === 'PING_PLAYER' && player.is_gm) {
+    if (msg.type === 'PING_PLAYER' && actorIsGm(player, msg)) {
       const targetId = String(msg.player_id ?? '')
       if (!targetId || targetId === playerId) return
       const target = room.players.get(targetId)
@@ -920,7 +1078,9 @@ wss.on('connection', (ws, req) => {
         const updatedChar = {
           ...char,
           counters: char.counters.map((c, i) =>
-            i === idx ? { ...c, current: Math.max(0, Number(c.current ?? 0) - 1) } : c
+            i === idx
+              ? { ...c, current: Math.max(0, Number(c.current ?? 0) - 1) }
+              : c
           ),
           updated_at: new Date().toISOString(),
         }
@@ -969,7 +1129,7 @@ wss.on('connection', (ws, req) => {
       broadcast(room, { type: 'CHAT_MESSAGE', message: chatMsg })
     }
 
-    if (msg.type === 'CHANGE_GM' && player.is_gm) {
+    if (msg.type === 'CHANGE_GM' && actorIsGm(player, msg)) {
       const targetId = String(msg.new_gm_id ?? '')
       if (!targetId || targetId.startsWith('npc-')) {
         send(ws, { type: 'ERROR', message: 'Нельзя передать права ГМа НПС' })
@@ -985,7 +1145,7 @@ wss.on('connection', (ws, req) => {
       broadcast(room, { type: 'CHANGE_GM', gm_id: msg.new_gm_id, state: getPublicState(room) })
     }
 
-    if (msg.type === 'SHOW_ENCOUNTER' && player.is_gm) {
+    if (msg.type === 'SHOW_ENCOUNTER' && actorIsGm(player, msg)) {
       const e = msg.encounter ?? {}
       const enemies = Array.isArray(e.enemies) && e.enemies.length > 0 ? e.enemies : []
       const first = enemies[0]
@@ -1008,7 +1168,7 @@ wss.on('connection', (ws, req) => {
       broadcast(room, { type: 'ENCOUNTER_UPDATE', encounter: room.activeEncounter })
     }
 
-    if (msg.type === 'UPDATE_ENCOUNTER' && player.is_gm && room.activeEncounter) {
+    if (msg.type === 'UPDATE_ENCOUNTER' && actorIsGm(player, msg) && room.activeEncounter) {
       const e = msg.encounter ?? {}
       room.activeEncounter = {
         ...room.activeEncounter,
@@ -1025,12 +1185,12 @@ wss.on('connection', (ws, req) => {
       broadcast(room, { type: 'ENCOUNTER_UPDATE', encounter: room.activeEncounter })
     }
 
-    if (msg.type === 'HIDE_ENCOUNTER' && player.is_gm) {
+    if (msg.type === 'HIDE_ENCOUNTER' && actorIsGm(player, msg)) {
       room.activeEncounter = null
       broadcast(room, { type: 'ENCOUNTER_UPDATE', encounter: null })
     }
 
-    if (msg.type === 'SET_THEME' && player.is_gm) {
+    if (msg.type === 'SET_THEME' && actorIsGm(player, msg)) {
       const theme = sanitizeTheme(msg.theme ?? {})
       const target = msg.target_player_id ?? null
       if (target && target !== 'all') {
@@ -1042,7 +1202,7 @@ wss.on('connection', (ws, req) => {
       broadcast(room, { type: 'ROOM_EXTRAS_UPDATE', extras: serializeRoomExtras(room) })
     }
 
-    if (msg.type === 'SET_ALLOW_PLAYER_THEME_EDITING' && player.is_gm) {
+    if (msg.type === 'SET_ALLOW_PLAYER_THEME_EDITING' && actorIsGm(player, msg)) {
       room.allowPlayerThemeEditing = Boolean(msg.enabled)
       if (!room.allowPlayerThemeEditing) {
         room.theme = { ...DEFAULT_THEME }
@@ -1051,7 +1211,7 @@ wss.on('connection', (ws, req) => {
       broadcast(room, { type: 'ROOM_EXTRAS_UPDATE', extras: serializeRoomExtras(room) })
     }
 
-    if (msg.type === 'SET_LEVEL_PRESET' && player.is_gm) {
+    if (msg.type === 'SET_LEVEL_PRESET' && actorIsGm(player, msg)) {
       const requestedLevelId = typeof msg.level_id === 'string' && msg.level_id.trim() ? msg.level_id.trim() : null
       const nextLevelId = requestedLevelId && hasLevelPreset(requestedLevelId) ? requestedLevelId : null
       const variant = msg.variant === 'alt' ? 'alt' : 'main'
@@ -1060,12 +1220,12 @@ wss.on('connection', (ws, req) => {
       broadcast(room, { type: 'ROOM_EXTRAS_UPDATE', extras: serializeRoomExtras(room) })
     }
 
-    if (msg.type === 'SET_LEVEL_VISIBILITY' && player.is_gm) {
+    if (msg.type === 'SET_LEVEL_VISIBILITY' && actorIsGm(player, msg)) {
       room.showLevelToPlayers = Boolean(msg.show_to_players)
       broadcast(room, { type: 'ROOM_EXTRAS_UPDATE', extras: serializeRoomExtras(room) })
     }
 
-    if (msg.type === 'CLEAR_PLAYER_THEME' && player.is_gm) {
+    if (msg.type === 'CLEAR_PLAYER_THEME' && actorIsGm(player, msg)) {
       const target = msg.target_player_id
       if (target) delete room.playerThemes[target]
       broadcast(room, { type: 'ROOM_EXTRAS_UPDATE', extras: serializeRoomExtras(room) })
@@ -1089,7 +1249,7 @@ wss.on('connection', (ws, req) => {
       broadcast(room, { type: 'ROOM_EXTRAS_UPDATE', extras: serializeRoomExtras(room) })
     }
 
-    if (msg.type === 'SET_MUSIC' && player.is_gm) {
+    if (msg.type === 'SET_MUSIC' && actorIsGm(player, msg)) {
       const url =
         msg.url !== undefined && msg.url !== null
           ? String(msg.url).trim().slice(0, 500)
@@ -1181,7 +1341,7 @@ wss.on('connection', (ws, req) => {
       })()
     }
 
-    if (msg.type === 'START_POLL' && player.is_gm) {
+    if (msg.type === 'START_POLL' && actorIsGm(player, msg)) {
       const poll = startPoll(room, msg.question, msg.options ?? [], msg.duration_sec)
       if (!poll) {
         send(ws, { type: 'ERROR', message: 'Нужен вопрос и минимум 2 варианта' })
@@ -1198,19 +1358,19 @@ wss.on('connection', (ws, req) => {
       broadcast(room, { type: 'ROOM_EXTRAS_UPDATE', extras: serializeRoomExtras(room) })
     }
 
-    if (msg.type === 'END_POLL' && player.is_gm && room.activePoll) {
+    if (msg.type === 'END_POLL' && actorIsGm(player, msg) && room.activePoll) {
       room.activePoll.open = false
       clearPollAutoClose(room.id)
       broadcast(room, { type: 'ROOM_EXTRAS_UPDATE', extras: serializeRoomExtras(room) })
     }
 
-    if (msg.type === 'CLEAR_POLL' && player.is_gm) {
+    if (msg.type === 'CLEAR_POLL' && actorIsGm(player, msg)) {
       room.activePoll = null
       clearPollAutoClose(room.id)
       broadcast(room, { type: 'ROOM_EXTRAS_UPDATE', extras: serializeRoomExtras(room) })
     }
 
-    if (msg.type === 'SHOW_SCREEN_MESSAGE' && player.is_gm) {
+    if (msg.type === 'SHOW_SCREEN_MESSAGE' && actorIsGm(player, msg)) {
       const text = String(msg.text ?? '').trim().slice(0, 800)
       if (!text) return
       room.screenMessage = {
@@ -1223,12 +1383,12 @@ wss.on('connection', (ws, req) => {
       broadcast(room, { type: 'ROOM_EXTRAS_UPDATE', extras: serializeRoomExtras(room) })
     }
 
-    if (msg.type === 'DISMISS_SCREEN_MESSAGE' && player.is_gm) {
+    if (msg.type === 'DISMISS_SCREEN_MESSAGE' && actorIsGm(player, msg)) {
       room.screenMessage = null
       broadcast(room, { type: 'ROOM_EXTRAS_UPDATE', extras: serializeRoomExtras(room) })
     }
 
-    if (msg.type === 'SET_HALL_OF_FAME' && player.is_gm) {
+    if (msg.type === 'SET_HALL_OF_FAME' && actorIsGm(player, msg)) {
       const providedPassword = normalizeLeaderboardPassword(msg.leaderboard_password ?? msg.password)
       if (providedPassword !== normalizeLeaderboardPassword(LEADERBOARD_EDIT_PASSWORD)) {
         send(ws, { type: 'ERROR', message: 'Неверный пароль редактирования лидерборда' })
@@ -1245,7 +1405,7 @@ wss.on('connection', (ws, req) => {
       }
     }
 
-    if (msg.type === 'SET_STAGE_FX' && player.is_gm) {
+    if (msg.type === 'SET_STAGE_FX' && actorIsGm(player, msg)) {
       const prev = room.stageFx ?? createRoomExtras().stageFx
       const raw = Number(msg.darkness)
       const darkness = Number.isFinite(raw) ? Math.max(0, Math.min(100, Math.round(raw))) : prev.darkness

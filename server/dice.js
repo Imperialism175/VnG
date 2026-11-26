@@ -30,7 +30,9 @@ export function parseAndRoll(expression) {
     if (count < 1 || count > MAX_DICE_PER_ROLL) {
       throw new Error(`Можно бросать от 1 до ${MAX_DICE_PER_ROLL} кубиков за раз`)
     }
-    for (let i = 0; i < count; i++) rolls.push(rollDie(sides))
+    for (let i = 0; i < count; i++) {
+      rolls.push(rollDie(sides))
+    }
   }
   if (!found) throw new Error('Формат: 2d20+3')
 

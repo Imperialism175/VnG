@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Lock, RotateCw, Scroll, Trash2, Unlock, PlusCircle } from 'lucide-react'
-import type { Character, CounterField, StatField, TextField } from '@/types'
+import type { Character, CounterField, StatField, TextField, SpecialSpellSlot } from '@/types'
 import { generateId } from '@/lib/utils'
 import { StatIcon } from '@/lib/statIcons'
 import { Panel } from '@/components/ui/Panel'
@@ -10,6 +10,7 @@ import {
   applySheetPreset,
   getStatEffectForCharacterSheet,
   getThresholdEffectsForCharacter,
+  isCoreSpecialField,
   isSkillPointCounter,
   isResearcherSheet,
   SKILL_POINTS_COUNTER_NAME,
@@ -80,22 +81,15 @@ function isAbilitiesField(name: string): boolean {
   return name.trim().toLowerCase() === 'способности'
 }
 
-function isInventoryLikeField(name: string): boolean {
-  const normalized = String(name ?? '').trim().toLowerCase()
-  return normalized === 'инвентарь' || normalized.includes('мешочек') || normalized === 'кпк'
-}
-
-function getTextFieldMaxLength(
-  presetId: SheetPresetId | null,
-  fieldName: string
-): number | null {
-  const normalized = String(fieldName ?? '').trim().toLowerCase()
-  if (presetId === 'engineer' && normalized === 'кпк') return 45
-  if (presetId === 'npc-vessel-deltarune' && isInventoryLikeField(fieldName)) return 20
-  if (presetId === 'overcomer' && normalized === 'кузница вдохновения') return 25
-  if (isInventoryLikeField(fieldName)) return 30
-  return null
-}
+ function getTextFieldMaxLength(
+   presetId: SheetPresetId | null,
+   fieldName: string
+ ): number | null {
+   const normalized = String(fieldName ?? '').trim().toLowerCase()
+   if (presetId === 'engineer' && normalized === 'кпк') return 45
+   if (presetId === 'overcomer' && normalized === 'кузница вдохновения') return 25
+   return null
+ }
 
 function isEnergyStat(name: string): boolean {
   return String(name ?? '').trim().toLowerCase() === 'энергия'
@@ -501,6 +495,26 @@ function toCounters(src: unknown): CounterField[] {
   })
 }
 
+function syncHpCounterFromImportedStats(character: Character): Character {
+  const isDaredevil = resolveCharacterPresetId(character.sheet_preset_id ?? null, character.class_status) === 'daredevil'
+  if (isDaredevil) return character
+
+  const hpStat = character.stats.find((s) => isHpStat(s.name))
+  const hpIdx = character.counters.findIndex((c) => isHealthCounter(c.name))
+  if (!hpStat || hpIdx < 0) return character
+
+  const spent = Math.max(0, Math.round(Number(hpStat.value) || 0))
+  const hpMax = getHpCounterMaxFromHpStat(
+    spent,
+    character.sheet_preset_id ?? null,
+    character.class_status
+  )
+  const counters = character.counters.map((c, i) =>
+    i === hpIdx ? { ...c, max: hpMax, current: hpMax } : c
+  )
+  return { ...character, counters }
+}
+
 function buildCharacterFromImportedJson(raw: unknown, base: Character): Character | null {
   const root = (raw ?? {}) as Record<string, unknown>
   const fromWrapped =
@@ -637,13 +651,10 @@ export function CharacterSheet({
         window.alert('Не удалось прочитать листик. Проверьте формат файла.')
         return
       }
-      if (!gmEditing) {
-        imported.stats = local.stats
-        imported.counters = local.counters
-        imported.stat_points_locked = local.stat_points_locked
-        imported.sheet_preset_locked = local.sheet_preset_locked
-      }
-      scheduleSave(imported)
+      imported.stat_points_locked = local.stat_points_locked
+      imported.sheet_preset_locked = local.sheet_preset_locked
+      imported.special_field_locks = local.special_field_locks ?? imported.special_field_locks ?? []
+      scheduleSave(syncHpCounterFromImportedStats(imported))
     } catch {
       window.alert('Ошибка загрузки листика. Неверный/чужой зашифрованный файл или повреждённый JSON.')
     } finally {
@@ -719,9 +730,7 @@ export function CharacterSheet({
         finalStats = finalStats.map((s) => (s.id === id ? { ...s, value: String(normalizedSpent) } : s))
         if (hpIdx >= 0) {
           finalCounters = finalCounters.map((c, i) =>
-            i === hpIdx
-              ? { ...c, max: hpMax, current: Math.min(c.current, hpMax) }
-              : c
+            i === hpIdx ? { ...c, max: hpMax, current: hpMax } : c
           )
         }
       }
@@ -854,7 +863,7 @@ export function CharacterSheet({
         nextStats,
         local.counters.map((c, i) => {
           if (i === pointsIdx) return { ...c, current: Math.max(0, c.current - delta) }
-          if (i === hpIdx) return { ...c, max: nextHpMax, current: Math.min(c.current, nextHpMax) }
+          if (i === hpIdx) return { ...c, max: nextHpMax, current: nextHpMax }
           return c
         }),
         local.sheet_preset_id ?? null,
@@ -951,6 +960,26 @@ export function CharacterSheet({
     scheduleSave({
       ...local,
       special_field_locks: [...next],
+    })
+  }
+
+  function addSpecialField() {
+    if (!gmEditing) return
+    const field: TextField = { id: generateId(), name: 'Особое поле', value: '' }
+    scheduleSave({
+      ...local,
+      text_fields: [...(local.text_fields ?? []), field],
+    })
+  }
+
+  function removeSpecialField(fieldId: string) {
+    if (!gmEditing) return
+    const field = (local.text_fields ?? []).find((f) => f.id === fieldId)
+    if (!field || isCoreSpecialField(field)) return
+    scheduleSave({
+      ...local,
+      text_fields: (local.text_fields ?? []).filter((f) => f.id !== fieldId),
+      special_field_locks: (local.special_field_locks ?? []).filter((id) => id !== fieldId),
     })
   }
 
@@ -1169,18 +1198,27 @@ export function CharacterSheet({
         {/* Custom text blocks — особые поля листа */}
         {templateSelected && !restrictedView && (
         <section>
-          <div className="flex items-center justify-between mb-2">
+          <div className="flex items-center justify-between mb-2 gap-2">
             <h3 className="text-sm font-semibold uppercase tracking-wide text-vng-muted">
               Особые поля
             </h3>
+            {gmEditing && (
+              <Button variant="ghost" size="sm" type="button" onClick={addSpecialField}>
+                <PlusCircle size={14} /> Добавить поле
+              </Button>
+            )}
           </div>
           <p className="text-xs text-vng-muted mb-3">
-            Набор особых полей фиксирован правилами листика. Можно менять только содержимое.
+            {gmEditing
+              ? 'Базовые поля листика + свои дополнительные. Замок скрывает редактирование у игрока.'
+              : 'Можно менять содержимое открытых полей. Названия базовых полей заданы шаблоном.'}
           </p>
           <div className="flex flex-col gap-3">
             {textFields.map((field) => {
               const fieldLocked = specialFieldLocks.has(field.id)
+              const coreField = isCoreSpecialField(field)
               const fieldReadOnly = !canEdit || (!gmEditing && fieldLocked)
+              const canRenameField = gmEditing || (!coreField && canEdit && !fieldLocked)
               const fieldMaxLen = getTextFieldMaxLength(resolvedPresetId, field.name)
               return (
                 <div
@@ -1188,7 +1226,7 @@ export function CharacterSheet({
                   className="rounded-lg border border-vng-border/80 bg-vng-bg/60 p-3 space-y-2"
                 >
                 <div className="flex items-center gap-2">
-                  {fieldReadOnly ? (
+                  {!canRenameField ? (
                     <span className="text-xs font-semibold uppercase text-vng-amber">{field.name}</span>
                   ) : (
                     <input
@@ -1208,7 +1246,17 @@ export function CharacterSheet({
                       {fieldLocked ? 'ЗАКРЫТО' : 'ОТКРЫТО'}
                     </button>
                   )}
-                  {canEdit && <span className="text-[10px] text-vng-muted">фиксировано</span>}
+                  {gmEditing && !coreField && (
+                    <button
+                      type="button"
+                      className="text-vng-muted hover:text-vng-danger p-1"
+                      onClick={() => removeSpecialField(field.id)}
+                      title="Удалить поле"
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  )}
+                  {coreField && <span className="text-[10px] text-vng-muted shrink-0">базовое</span>}
                 </div>
                 {isAbilitiesField(field.name) ? (
                   <AbilityLevelsTable
@@ -1257,6 +1305,17 @@ export function CharacterSheet({
             )}
           </div>
         </section>
+        )}
+
+        {templateSelected && resolvedPresetId === 'old-friend' && !restrictedView && (
+           <OldFriendSpellsBlock
+             spells={local.spells}
+             confirmed={local.spellsChoiceConfirmed}
+             onUpdateSpells={(s) => scheduleSave({ ...local, spells: s })}
+             onConfirm={() => scheduleSave({ ...local, spellsChoiceConfirmed: !local.spellsChoiceConfirmed })}
+             readOnly={!canEdit || (!gmEditing && statPointsLocked)}
+             gmEditing={gmEditing}
+           />
         )}
 
         {/* Counters */}
@@ -1396,22 +1455,30 @@ export function CharacterSheet({
             )
           })()}
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-            {activeStats.map((stat, index) => (
-              <StatRow
-                key={stat.id}
-                stat={stat}
-                classStatus={local.class_status}
-                sheetPresetId={local.sheet_preset_id ?? null}
-                index={index}
-                readOnly={!canEdit || (!gmEditing && statPointsLocked)}
-                canSpend={canEdit && !statPointsLocked && local.counters.some((c) => isSkillPointCounter(c.name))}
-                researcherMode={researcherMode}
-                canSetInfinity={canEdit && researcherMode}
-                onUpdate={(p) => updateStat(stat.id, p)}
-                onRemove={() => removeStat(stat.id)}
-                onSpendPoint={(d) => spendSkillPointOnStat(stat.id, d)}
+            {resolvedPresetId === 'old-friend' ? (
+              <OldFriendStatsBlock 
+                stats={activeStats} 
+                onUpdate={(id, p) => updateStat(id, p)} 
+                readOnly={!canEdit || (!gmEditing && statPointsLocked)} 
               />
-            ))}
+            ) : (
+              activeStats.map((stat, index) => (
+                <StatRow
+                  key={stat.id}
+                  stat={stat}
+                  classStatus={local.class_status}
+                  sheetPresetId={local.sheet_preset_id ?? null}
+                  index={index}
+                  readOnly={!canEdit || (!gmEditing && statPointsLocked)}
+                  canSpend={canEdit && !statPointsLocked && local.counters.some((c) => isSkillPointCounter(c.name))}
+                  researcherMode={researcherMode}
+                  canSetInfinity={canEdit && researcherMode}
+                  onUpdate={(p) => updateStat(stat.id, p)}
+                  onRemove={() => removeStat(stat.id)}
+                  onSpendPoint={(d) => spendSkillPointOnStat(stat.id, d)}
+                />
+              ))
+            )}
             {activeStats.length === 0 && (
               <p className="text-xs text-vng-muted text-center py-2 col-span-full">Нет характеристик</p>
             )}
@@ -1780,5 +1847,126 @@ function StatRow({
         </>
       )}
     </div>
+  )
+}
+
+function OldFriendStatsBlock({
+  stats,
+  onUpdate,
+  readOnly,
+}: {
+  stats: StatField[]
+  onUpdate: (id: string, patch: Partial<StatField>) => void
+  readOnly?: boolean
+}) {
+  return (
+    <>
+      {stats.map((stat) => {
+        const val = Number(stat.value) || 0
+        return (
+          <div key={stat.id} className="vng-stat-tile flex flex-col items-center p-2 rounded bg-vng-bg border border-vng-border">
+            <span className="text-xs uppercase text-vng-muted font-bold mb-2">{stat.name}</span>
+            <div className="flex items-center gap-2">
+              {!readOnly && (
+                <button
+                  type="button"
+                  onClick={() => onUpdate(stat.id, { value: String(Math.max(-1, val - 1)) })}
+                  disabled={val <= -1}
+                  className="w-6 h-6 flex items-center justify-center rounded bg-vng-elevated border border-vng-border hover:bg-vng-border disabled:opacity-50"
+                >
+                  -
+                </button>
+              )}
+              <span className="text-xl font-bold text-vng-amber w-8 text-center vng-mono">
+                {stat.value || '0'}
+              </span>
+              {!readOnly && (
+                <button
+                  type="button"
+                  onClick={() => onUpdate(stat.id, { value: String(Math.min(1, val + 1)) })}
+                  disabled={val >= 1}
+                  className="w-6 h-6 flex items-center justify-center rounded bg-vng-elevated border border-vng-border hover:bg-vng-border disabled:opacity-50"
+                >
+                  +
+                </button>
+              )}
+            </div>
+          </div>
+        )
+      })}
+    </>
+  )
+}
+
+function OldFriendSpellsBlock({
+  spells = [],
+  confirmed,
+  onUpdateSpells,
+  onConfirm,
+  readOnly,
+  gmEditing,
+}: {
+  spells?: SpecialSpellSlot[]
+  confirmed?: boolean
+  onUpdateSpells: (spells: SpecialSpellSlot[]) => void
+  onConfirm: () => void
+  readOnly?: boolean
+  gmEditing?: boolean
+}) {
+  const currentSpells = spells.length === 7 ? spells : Array.from({ length: 7 }).map((_, i) => ({
+    level: i + 1,
+    text: spells[i]?.text || '',
+    unlocked: !!spells[i]?.unlocked,
+  }))
+  const unlockedCount = currentSpells.filter((s) => s.unlocked).length
+
+  return (
+    <section className="mt-4 mb-4">
+      <div className="flex flex-col gap-2 p-3 border border-vng-border bg-vng-bg/60 rounded-lg">
+        <h3 className="text-sm uppercase tracking-wide text-vng-muted font-bold">
+          Заклинания (выбрано {unlockedCount} из 4)
+        </h3>
+        {currentSpells.map((spell, i) => (
+          <div key={i} className="flex flex-col sm:flex-row gap-2 items-start sm:items-center py-1">
+            <label className="flex items-center gap-2 w-full sm:w-1/4 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={spell.unlocked}
+                disabled={readOnly || (confirmed && !gmEditing) || (!spell.unlocked && unlockedCount >= 4 && !gmEditing)}
+                onChange={(e) => {
+                  const next = [...currentSpells]
+                  next[i] = { ...next[i], unlocked: e.target.checked }
+                  onUpdateSpells(next)
+                }}
+                className="w-4 h-4 bg-vng-elevated border-vng-border rounded cursor-pointer"
+              />
+              <span className={`text-xs font-semibold ${spell.unlocked ? 'text-vng-amber' : 'text-vng-muted'}`}>
+                Слот {i + 1}
+              </span>
+            </label>
+            <input
+              className="flex-1 w-full bg-vng-elevated text-sm border border-vng-border rounded px-2 py-1.5 focus:border-vng-amber/40 focus:outline-none"
+              value={spell.text}
+              placeholder={`Заклинание ${i + 1}...`}
+              readOnly={readOnly || (!spell.unlocked && !gmEditing)}
+              onChange={(e) => {
+                const next = [...currentSpells]
+                next[i] = { ...next[i], text: e.target.value }
+                onUpdateSpells(next)
+              }}
+            />
+          </div>
+        ))}
+        <div className="flex justify-end mt-2 pt-2 border-t border-vng-border/60">
+          <Button
+            type="button"
+            disabled={readOnly || (!confirmed && unlockedCount !== 4)}
+            onClick={onConfirm}
+          >
+            {confirmed ? 'Разблокировать выбор' : 'Подтвердить выбор (4 заклинания)'}
+          </Button>
+        </div>
+      </div>
+    </section>
   )
 }

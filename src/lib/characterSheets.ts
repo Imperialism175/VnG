@@ -10,7 +10,8 @@ export const DEFAULT_STATS = [
   'УДАЧА',
 ] as const
 
-export type SheetPresetId =
+ export type SheetPresetId =
+   | 'old-friend'
   | 'classic'
   | 'characteristic-sheet'
   | 'friendship'
@@ -161,6 +162,43 @@ function withBase(base: Character, opts?: {
 }
 
 export const SHEET_PRESETS: SheetPresetDef[] = [
+   {
+     id: 'old-friend',
+     label: 'ЛИСТ СТАРОГО ДРУГА',
+     points: 'спецправила',
+     pointsValue: null,
+     notes: 'Характеристики строго (-1, 0, 1). 7 уровней заклинаний, из которых открываются только 4.',
+     apply: (base) => {
+       const prepared = withBase(base, {
+         classStatus: 'ЛИСТ СТАРОГО ДРУГА',
+         skillPoints: null,
+         extraText: [
+           textField(
+             'Правило листика',
+             'Характеристики МЕХАНИКА, ПЛОТЬ, ДУХОВНОСТЬ могут быть только -1, 0 или 1.'
+           ),
+         ],
+       })
+       const text_fields = prepared.text_fields.filter(f => String(f.name ?? '').trim().toLowerCase() !== 'способности')
+       
+       const spells = []
+       for (let i = 1; i <= 7; i++) {
+         spells.push({ level: i, text: '', unlocked: false })
+       }
+ 
+       return {
+         ...prepared,
+         text_fields,
+         stats: [
+           stat('МЕХАНИКА', '0'),
+           stat('ПЛОТЬ', '0'),
+           stat('ДУХОВНОСТЬ', '0'),
+         ],
+         spells,
+         spellsChoiceConfirmed: false,
+       }
+     },
+   },
   {
     id: 'classic',
     label: 'Классический листик',
@@ -672,16 +710,36 @@ export function isSkillPointCounter(name: string) {
   return /очки\s*характеристик|скилл[-\s]*поинт/i.test(name)
 }
 
+export function isCoreSpecialFieldName(name: string): boolean {
+  const normalized = String(name ?? '').trim().toLowerCase()
+  return SPECIAL_FIELD_SLOTS.some(
+    (slot) => slot.fallback.toLowerCase() === normalized || slot.aliases.includes(normalized)
+  )
+}
+
+export function isCoreSpecialField(field: TextField): boolean {
+  return isCoreSpecialFieldName(field.name)
+}
+
+/** Базовые 3 слота листика + все дополнительные поля, созданные ГМ */
 export function ensureSpecialTextFields(textFields: TextField[] | undefined): TextField[] {
   const existing = Array.isArray(textFields) ? textFields : []
-  const byName = new Map(existing.map((f) => [String(f.name ?? '').trim().toLowerCase(), f]))
+  const remaining = [...existing]
+  const core: TextField[] = []
 
-  return SPECIAL_FIELD_SLOTS.map((slot) => {
-    const found = slot.aliases
-      .map((alias) => byName.get(alias))
-      .find((field): field is TextField => Boolean(field))
-    return found ? { ...found } : textField(slot.fallback, '')
-  })
+  for (const slot of SPECIAL_FIELD_SLOTS) {
+    const idx = remaining.findIndex((f) =>
+      slot.aliases.includes(String(f.name ?? '').trim().toLowerCase())
+    )
+    if (idx >= 0) {
+      core.push({ ...remaining[idx] })
+      remaining.splice(idx, 1)
+    } else {
+      core.push(textField(slot.fallback, ''))
+    }
+  }
+
+  return [...core, ...remaining.map((f) => ({ ...f }))]
 }
 
 function ensureAbilityLevelsTemplate(text: string): string {
@@ -801,6 +859,7 @@ const TABLES: Partial<Record<SheetPresetId, ThresholdTable>> = {
   'characteristic-sheet': table([]),
   friendship: table([]),
   interleaf: table([]),
+   'old-friend': table([]),
   condemned: table([
     [1, '-∞'], [2, '-∞'], [3, '-∞'], [4, '-∞'], [5, '-∞'], [6, '-∞'], [8, -1],
   ]),
@@ -857,6 +916,7 @@ function normalizePresetIdByClassStatus(classStatus: string): SheetPresetId | nu
   if (value.includes('междулист') || value.includes('междудист')) return 'interleaf'
   if (value.includes('дружб')) return 'friendship'
   if (value.includes('приговор')) return 'condemned'
+   if (value.includes('друг') && value.includes('стар')) return 'old-friend'
   if (value.includes('альт кайна')) return 'alt-kaina'
   if (value.includes('молчун')) return 'molchun'
   if (value.includes('гарри')) return 'garry'
